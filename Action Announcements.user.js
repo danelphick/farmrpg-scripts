@@ -28,6 +28,56 @@ function parseTimeInGameTZ(timeString) {
   }).setZone(localTimeZone);
 }
 
+// Diagnostics for tracking down timers that don't update. Set DEBUG to true and filter the console
+// on "[Action Announcements" to see them.
+const DEBUG = false;
+
+function debugLog(message) {
+  if (!DEBUG) {
+    return;
+  }
+  console.log(`[Action Announcements ${DateTime.now().toFormat("HH:mm:ss.SSS")}] ${message}`);
+}
+
+const lastDebugMessages = {};
+// Like debugLog, but skips a message identical to the last one logged under the same key, so
+// frequently repeated checks don't flood the console.
+function debugLogChanged(key, message) {
+  if (!DEBUG || lastDebugMessages[key] == message) {
+    return;
+  }
+  lastDebugMessages[key] = message;
+  debugLog(message);
+}
+
+function formatTime(time) {
+  if (time == null) {
+    return "none";
+  }
+  if (!Number.isInteger(time)) {
+    return `${time} (not a timestamp)`;
+  }
+  const secondsLeft = Math.round((time - Date.now()) / 1000);
+  const relative = secondsLeft >= 0 ? `in ${secondsLeft}s` : `${-secondsLeft}s ago`;
+  return `${DateTime.fromMillis(time).toFormat("MM-dd HH:mm:ss")} (${relative})`;
+}
+
+function describeAllControls() {
+  return Object.entries(actionControls)
+    .map(([name, control]) => `${name}=${control.state}@${formatTime(control.finishTime)}`)
+    .join(", ");
+}
+
+// Gives each page element a stable id so the logs show whether a page was replaced or reused.
+let lastPageId = 0;
+const pageIds = new WeakMap();
+function describePage(page) {
+  if (!pageIds.has(page)) {
+    pageIds.set(page, ++lastPageId);
+  }
+  return `${page.getAttribute("data-page")}#${pageIds.get(page)} [${page.className}]`;
+}
+
 let myBox = null;
 
 const synth = window.speechSynthesis;
@@ -305,6 +355,9 @@ const ActionState = Object.freeze({
   // This is used for cooking actions that are dependent on the main cooking action. Season can't be
   // done if cooking will be finished before the 30 min timer is up.
   NA: "N/A",
+  // A meal is cooking and the action could become available before it finishes, but the kitchen
+  // page doesn't say when. Visiting the oven page resolves it.
+  UNKNOWN: "unknown",
 });
 
 class ActionControl {
@@ -328,30 +381,64 @@ class ActionControl {
     if (finishTime == null) {
       throw new Error("finishTime can't be null");
     }
+    const oldState = this.state;
+    const oldFinishTime = this.finishTime;
     this.finishTime = finishTime;
-    // Transition to WAITING for a future timer, or whenever leaving the NA state because the
-    // action has become available again (e.g. it now shows as ready on the oven page after a
-    // new meal started cooking). For already-expired timers in other states, preserve the
+    // Transition to WAITING for a future timer, or whenever leaving the NA or UNKNOWN states
+    // because the action has become available again (e.g. it now shows as ready on the oven page
+    // after a new meal started cooking). For already-expired timers in other states, preserve the
     // current state so navigating back to a page doesn't re-trigger announcements.
-    if (finishTime > Date.now() || this.state == ActionState.NA) {
+    if (
+      finishTime > Date.now() ||
+      this.state == ActionState.NA ||
+      this.state == ActionState.UNKNOWN
+    ) {
       this.state = ActionState.WAITING;
     }
+    this.logChange("setFinishTime", oldState, oldFinishTime, true);
   }
 
   // This doesn't clear the timer, so if the window is reloaded while the timer is still showing, it
   // will be re-shown.
   setTimerComplete() {
+    const oldState = this.state;
     this.state = ActionState.READY;
+    this.logChange("setTimerComplete", oldState, this.finishTime);
   }
 
   setTimerCleared() {
+    const oldState = this.state;
+    const oldFinishTime = this.finishTime;
     this.finishTime = null;
     this.state = ActionState.CLEARED;
+    this.logChange("setTimerCleared", oldState, oldFinishTime);
   }
 
   setTimerNA() {
+    const oldState = this.state;
+    const oldFinishTime = this.finishTime;
     this.finishTime = null;
     this.state = ActionState.NA;
+    this.logChange("setTimerNA", oldState, oldFinishTime);
+  }
+
+  setTimerUnknown() {
+    const oldState = this.state;
+    const oldFinishTime = this.finishTime;
+    this.finishTime = null;
+    this.state = ActionState.UNKNOWN;
+    this.logChange("setTimerUnknown", oldState, oldFinishTime);
+  }
+
+  // Unchanged values are only logged when `always` is set, since some of these methods are called
+  // every second by updateTimerSpans.
+  logChange(method, oldState, oldFinishTime, always = false) {
+    if (always || oldState != this.state || oldFinishTime != this.finishTime) {
+      debugLog(
+        `${this.name}.${method}: ${oldState}@${formatTime(oldFinishTime)} -> ` +
+          `${this.state}@${formatTime(this.finishTime)}`
+      );
+    }
   }
 
   couldBeReady() {
@@ -366,6 +453,10 @@ const actionControls = {
   season: new ActionControl("kitchen", "season_finish_time", 5 * 60, 30 * 60, "Time to season"),
   crop: new ActionControl("farm", "crop_finish_time", null, null, "Crops done"),
 };
+for (const [name, control] of Object.entries(actionControls)) {
+  control.name = name;
+}
+debugLog(`Loaded stored timers: ${describeAllControls()}`);
 
 let preferencesHaveBeenInitialized = false;
 function onInitPreferences() {
@@ -405,6 +496,7 @@ function onPreferencesChanged() {
 function addActionEventListener(activityName) {
   const control = actionControls[activityName];
   control.button.off("click.action-announcements").on("click.action-announcements", (_click) => {
+    debugLog(`${activityName} button clicked`);
     setTimeout(() => setKitchenTimer(activityName, false), 10);
   });
 }
@@ -421,6 +513,10 @@ function setTimeLeft(activityName, timeLeft, override=false) {
   const newFinishTime = now + timeLeft * 1000;
 
   if (!override && control.finishTime != null && control.finishTime > now) {
+    debugLog(
+      `setTimeLeft ${activityName}: keeping existing timer ${formatTime(control.finishTime)} ` +
+        `instead of ${formatTime(newFinishTime)}`
+    );
     return;
   }
   setFinishTime(activityName, newFinishTime);
@@ -453,6 +549,7 @@ function updateKitchenButtons() {
   actionControls.cook.button
     .off("click.action-announcements")
     .on("click.action-announcements", () => {
+      debugLog("Cook all button clicked");
       // Set cook to WAITING with a placeholder so updateTimerSpans doesn't NA the sub-timers
       // before the DOM mutation updates us with the real cook finish time.
       if (actionControls.cook.state !== ActionState.WAITING) {
@@ -463,15 +560,54 @@ function updateKitchenButtons() {
       }
     });
 
-  const finishTimeSpan = contentBlock.find("span[data-countdown-to]")[0];
+  const finishTimeSpans = contentBlock.find("span[data-countdown-to]");
+  const countdowns = finishTimeSpans.get().map((span) => span.getAttribute("data-countdown-to"));
+  debugLog(
+    `updateKitchenButtons: page ${describePage(kitchen)}, ${contentBlock.length} content ` +
+      `block(s), ${buttons.length} button(s), cook button ` +
+      `${actionControls.cook.button.length ? "found" : "missing"}, countdowns: ` +
+      `${countdowns.join(", ") || "none"}; before: ${describeAllControls()}`
+  );
+  const finishTimeSpan = finishTimeSpans[0];
   if (finishTimeSpan) {
     const finishTimeString = finishTimeSpan.getAttribute("data-countdown-to");
     const finishTime = parseTimeInGameTZ(finishTimeString).toJSDate();
 
     setFinishTime("cook", finishTime);
+
+    // Each oven shows an icon (e.g. alt="Ready to Stir") for every action that is ready now. Without
+    // this, stir/taste/season are only updated from the oven page, so a meal started elsewhere
+    // (e.g. on mobile) leaves them N/A here.
+    const readyActions = new Set(
+      contentBlock
+        .find("img[alt^='Ready to ']")
+        .get()
+        .map((img) => img.alt.substring("Ready to ".length).toLowerCase())
+    );
+    debugLog(`updateKitchenButtons: ready actions: ${[...readyActions].join(", ") || "none"}`);
+    for (const action of readyActions) {
+      if (action in actionControls) {
+        setFinishTime(action, new Date().getTime());
+      }
+    }
+
+    // An N/A action that isn't ready could still become available if the meal will cook for
+    // longer than the action's cooldown, but the kitchen page has no countdown for it.
+    const cookTimeLeft = actionControls.cook.finishTime - new Date().getTime();
+    for (const action of ["stir", "taste", "season"]) {
+      const control = actionControls[action];
+      if (
+        !readyActions.has(action) &&
+        control.state == ActionState.NA &&
+        cookTimeLeft > control.addTime * 1000
+      ) {
+        control.setTimerUnknown();
+      }
+    }
   } else {
     // If no finish time is available then nothing is cooking so stir/taste/season can't be
     // possible.
+    debugLog("updateKitchenButtons: no countdown, marking stir/taste/season N/A");
     for (const control of ["stir", "taste", "season"]) {
       actionControls[control].setTimerNA();
     }
@@ -489,6 +625,12 @@ function updateOvenTimers() {
   let contentBlock = $(oven).find("div.content-block");
 
   const timeSpans = contentBlock.find("span[data-countdown-to]");
+  const actionButtons = contentBlock.find("button[data-oven]");
+  debugLog(
+    `updateOvenTimers: page ${describePage(oven)}, ${contentBlock.length} content block(s), ` +
+      `${timeSpans.length} countdown(s), ${actionButtons.length} action button(s); ` +
+      `before: ${describeAllControls()}`
+  );
   notSeenActions = ["stir", "taste", "season"];
   // The latest countdown on the oven page is the cooking-completion time (all sub-actions
   // complete before the meal is ready). Used below to refresh a stale cook timer.
@@ -501,6 +643,10 @@ function updateOvenTimers() {
     }
     const actionText = timeSpan.parentElement.previousElementSibling.children[0].textContent;
     const action = getFirstWord(actionText).toLowerCase();
+    debugLog(
+      `updateOvenTimers: countdown "${actionText.trim()}" to ${actionCountdownTo} = ` +
+        `${formatTime(actionReadyTime)}`
+    );
     if (action in actionControls) {
       // Don't reset it to the same value as that would reset the state to WAITING and cause
       // repeated announcements.
@@ -511,9 +657,9 @@ function updateOvenTimers() {
     }
   }
 
-  const actionButtons = contentBlock.find("button[data-oven]");
   for (const button of actionButtons) {
     const action = getFirstWord(button.textContent).toLowerCase();
+    debugLog(`updateOvenTimers: button "${button.textContent.trim()}" available`);
     if (action in actionControls) {
       setFinishTime(action, new Date().getTime());
       notSeenActions.splice(notSeenActions.indexOf(action), 1);
@@ -525,14 +671,22 @@ function updateOvenTimers() {
   // started cooking in another browser), refresh it from the cooking-completion time. Otherwise
   // updateTimerSpans would keep flagging the sub-actions N/A because cook isn't WAITING.
   if (latestCountdownTime != null && actionControls.cook.state != ActionState.WAITING) {
+    debugLog(`updateOvenTimers: cook is ${actionControls.cook.state}, refreshing from countdown`);
     setFinishTime("cook", latestCountdownTime);
+  } else {
+    debugLog(
+      `updateOvenTimers: not refreshing cook (latest countdown ` +
+        `${formatTime(latestCountdownTime)}, cook ${actionControls.cook.state})`
+    );
   }
 
   // If an action doesn't appears on the oven screen, that it means that action won't be available
   // again before the meal is cooked, so mark it as N/A.
+  debugLog(`updateOvenTimers: not on oven page: ${notSeenActions.join(", ") || "none"}`);
   for (const action of notSeenActions) {
     actionControls[action].setTimerNA();
   }
+  debugLog(`updateOvenTimers: after: ${describeAllControls()}`);
 }
 
 function addListenerToPlantAllButton() {
@@ -608,6 +762,14 @@ function updateTimerSpans() {
       actionControls.cook.state != ActionState.WAITING ||
       actionControls[control].finishTime > actionControls.cook.finishTime
     ) {
+      if (actionControls[control].state != ActionState.NA) {
+        debugLog(
+          `updateTimerSpans: ${control} N/A because ` +
+            (actionControls.cook.state != ActionState.WAITING
+              ? `cook is ${actionControls.cook.state}`
+              : `it finishes after cook (${formatTime(actionControls.cook.finishTime)})`)
+        );
+      }
       actionControls[control].setTimerNA();
     }
   }
@@ -619,6 +781,8 @@ function updateTimerSpans() {
     if (!control.couldBeReady()) {
       if (control.state == ActionState.NA) {
         control.span.text("N/A").css("color", "gray");
+      } else if (control.state == ActionState.UNKNOWN) {
+        control.span.text("Unknown").css("color", "gray");
       }
       continue;
     }
@@ -773,16 +937,26 @@ function monitorPlantAll() {
 }
 
 function monitorKitchen() {
+  let polls = 0;
   function mutationCallback(mutationList, observer) {
     const newKitchen = $("#fireworks div.pages div[data-page=kitchen]");
 
     if (!newKitchen.length) {
+      if (polls++ == 0) {
+        debugLog("monitorKitchen: waiting for kitchen page");
+      }
       setTimeout(() => {
         mutationCallback(mutationList, observer);
       }, 10);
       return;
     }
+    const trigger = mutationList ? `${mutationList.length} mutation(s)` : "navigation";
     if (kitchen != newKitchen.get()[0]) {
+      debugLog(
+        `monitorKitchen: new page after ${polls} poll(s), trigger ${trigger}; matching pages: ` +
+          newKitchen.get().map(describePage).join(", ")
+      );
+      delete lastDebugMessages.kitchen;
       kitchen = newKitchen.get()[0];
       updateKitchenButtons();
       if (observer != null) {
@@ -794,23 +968,39 @@ function monitorKitchen() {
         attributes: false,
         subtree: false,
       });
+    } else {
+      debugLogChanged(
+        "kitchen",
+        `monitorKitchen: same page ${describePage(kitchen)}, not re-reading (trigger ${trigger})`
+      );
     }
+    polls = 0;
   }
 
   mutationCallback();
 }
 
 function monitorOven() {
+  let polls = 0;
   function mutationCallback(mutationList, observer) {
     const newOven = $("#fireworks div.pages div[data-page=oven]");
 
     if (!newOven.length) {
+      if (polls++ == 0) {
+        debugLog("monitorOven: waiting for oven page");
+      }
       setTimeout(() => {
         mutationCallback(mutationList, observer);
       }, 10);
       return;
     }
+    const trigger = mutationList ? `${mutationList.length} mutation(s)` : "navigation";
     if (oven != newOven.get()[0]) {
+      debugLog(
+        `monitorOven: new page after ${polls} poll(s), trigger ${trigger}; matching pages: ` +
+          newOven.get().map(describePage).join(", ")
+      );
+      delete lastDebugMessages.oven;
       oven = newOven.get()[0];
       updateOvenTimers();
       if (observer != null) {
@@ -822,7 +1012,13 @@ function monitorOven() {
         attributes: false,
         subtree: false,
       });
+    } else {
+      debugLogChanged(
+        "oven",
+        `monitorOven: same page ${describePage(oven)}, not re-reading (trigger ${trigger})`
+      );
     }
+    polls = 0;
   }
 
   mutationCallback();
@@ -832,16 +1028,32 @@ function addLocationObserver(callback) {
   const config = { attributes: false, childList: true, subtree: false };
   const observer = new MutationObserver(callback);
   observer.observe(document.body, config);
+  // Some navigations (e.g. kitchen to oven) don't change the body's children, but every
+  // navigation adds a page here.
+  for (const pages of $("#fireworks div.pages").get()) {
+    observer.observe(pages, config);
+  }
 }
 
 function observerCallback() {
   const url = new URL(window.location.href.replace("#!", ""));
   const pathname = url.pathname;
+  const pages = $("#fireworks div.pages div[data-page]").get();
+  debugLogChanged(
+    "location",
+    `Location ${window.location.href}; pages: ${pages.map(describePage).join(", ")}`
+  );
   if (pathname.endsWith("/xfarm.php")) {
     monitorPlantAll();
-  } else if (pathname.endsWith("/kitchen.php")) {
+  }
+  // Kitchen and oven pages are found by their page element rather than the URL, so they're read
+  // as soon as they're added even if the URL hasn't been updated yet. The monitors ignore pages
+  // they've already read.
+  const pageNames = pages.map((page) => page.getAttribute("data-page"));
+  if (pageNames.includes("kitchen")) {
     monitorKitchen();
-  } else if (pathname.endsWith("/oven.php")) {
+  }
+  if (pageNames.includes("oven")) {
     monitorOven();
   }
 }
