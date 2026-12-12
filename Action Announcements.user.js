@@ -776,16 +776,20 @@ let showingFarmNotification = false;
 let lastFarmNotification = "";
 
 function updateTimerSpans() {
+  const currentTime = new Date().getTime();
+  // Once cooking is done, stir/taste/season can't be done any more. Checking the cook finish time
+  // as well as its state matters after a reload, when cook starts out WAITING even if it has
+  // already finished, and would otherwise only become READY after the sub-actions announced.
+  const cookDone =
+    actionControls.cook.state != ActionState.WAITING ||
+    actionControls.cook.finishTime <= currentTime;
   for (const control of ["stir", "taste", "season"]) {
-    if (
-      actionControls.cook.state != ActionState.WAITING ||
-      actionControls[control].finishTime > actionControls.cook.finishTime
-    ) {
+    if (cookDone || actionControls[control].finishTime > actionControls.cook.finishTime) {
       if (actionControls[control].state != ActionState.NA) {
         debugLog(
           `updateTimerSpans: ${control} N/A because ` +
-            (actionControls.cook.state != ActionState.WAITING
-              ? `cook is ${actionControls.cook.state}`
+            (cookDone
+              ? `cook is ${actionControls.cook.state}@${formatTime(actionControls.cook.finishTime)}`
               : `it finishes after cook (${formatTime(actionControls.cook.finishTime)})`)
         );
       }
@@ -795,7 +799,6 @@ function updateTimerSpans() {
 
   let kitchenNotificationText = "";
   let farmNotificationText = "";
-  const currentTime = new Date().getTime();
   for (const control of Object.values(actionControls)) {
     if (!control.couldBeReady()) {
       if (control.state == ActionState.NA) {
