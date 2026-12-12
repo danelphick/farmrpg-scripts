@@ -575,29 +575,48 @@ function updateKitchenButtons() {
 
     setFinishTime("cook", finishTime);
 
-    // Each oven shows an icon (e.g. alt="Ready to Stir") for every action that is ready now. Without
-    // this, stir/taste/season are only updated from the oven page, so a meal started elsewhere
-    // (e.g. on mobile) leaves them N/A here.
-    const readyActions = new Set(
-      contentBlock
-        .find("img[alt^='Ready to ']")
-        .get()
-        .map((img) => img.alt.substring("Ready to ".length).toLowerCase())
+    // Each oven has an icon per action (e.g. <img alt="Ready to stir" data-oven-action="stir"
+    // data-available-at="1795859047">), which is hidden until the action is ready. Without this,
+    // stir/taste/season are only updated from the oven page, so a meal started elsewhere (e.g. on
+    // mobile) leaves them N/A here. Use the earliest oven, since that's when there's something to
+    // do.
+    const availableTimes = {};
+    for (const img of contentBlock.find("img[data-oven-action]").get()) {
+      const action = img.getAttribute("data-oven-action").toLowerCase();
+      const availableAt = Number(img.getAttribute("data-available-at"));
+      let time;
+      if (availableAt > 0) {
+        time = availableAt * 1000;
+      } else if (!img.hidden) {
+        time = new Date().getTime();
+      } else {
+        continue;
+      }
+      if (!(action in availableTimes) || time < availableTimes[action]) {
+        availableTimes[action] = time;
+      }
+    }
+    debugLog(
+      `updateKitchenButtons: available times: ` +
+        (Object.entries(availableTimes)
+          .map(([action, time]) => `${action}=${formatTime(time)}`)
+          .join(", ") || "none")
     );
-    debugLog(`updateKitchenButtons: ready actions: ${[...readyActions].join(", ") || "none"}`);
-    for (const action of readyActions) {
-      if (action in actionControls) {
-        setFinishTime(action, new Date().getTime());
+    for (const [action, time] of Object.entries(availableTimes)) {
+      // Don't reset it to the same value as that would reset the state to WAITING and cause
+      // repeated announcements.
+      if (action in actionControls && actionControls[action].finishTime != time) {
+        setFinishTime(action, time);
       }
     }
 
-    // An N/A action that isn't ready could still become available if the meal will cook for
-    // longer than the action's cooldown, but the kitchen page has no countdown for it.
+    // An N/A action with no icon could still become available if the meal will cook for longer
+    // than the action's cooldown, but the kitchen page doesn't say when.
     const cookTimeLeft = actionControls.cook.finishTime - new Date().getTime();
     for (const action of ["stir", "taste", "season"]) {
       const control = actionControls[action];
       if (
-        !readyActions.has(action) &&
+        !(action in availableTimes) &&
         control.state == ActionState.NA &&
         cookTimeLeft > control.addTime * 1000
       ) {
