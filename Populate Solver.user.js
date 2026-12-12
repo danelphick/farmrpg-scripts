@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Populate Solver
-// @version      1.0
+// @version      1.1
 // @description  Captures masteries/inventory and other settings to populate keubsfarm.org's settings.
 // @author       danelphick@
 // @match        https://*.farmrpg.com/index.php
@@ -12,12 +12,14 @@
 // @grant        GM.setValue
 // @grant        GM.getValue
 // @grant        GM_addValueChangeListener
+// @grant        unsafeWindow
 // @require      http://code.jquery.com/jquery-3.6.0.min.js
+// @require      https://github.com/danelphick/farmrpg/raw/main/FarmRPG%20Capture.lib.js
 // ==/UserScript==
 
 (function () {
   /* globals jQuery, $, navigation, GM, GM_getValue, GM_setValue,
-     GM_addValueChangeListener */
+     GM_addValueChangeListener, unsafeWindow */
   "use strict";
 
   // Shared script storage is the bridge between the two domains this script
@@ -50,14 +52,14 @@
     label: "Mastery",
     textKey: "masteryText",
     textareaId: "mastery-text",
-    // readMasteryText already builds the abridged shape, item by item.
+    // masteryText already builds the abridged shape, item by item.
     prepare: (text) => text,
   });
   const INVENTORY = textKind({
     label: "Inventory",
     textKey: "inventoryText",
     textareaId: "inventory-text",
-    // readInventoryText already builds the abridged shape, item by item.
+    // inventoryText already builds the abridged shape, item by item.
     prepare: (text) => text,
   });
   // The farm's stats go into the solver's own settings controls rather than a
@@ -163,96 +165,64 @@
     return `${Math.round(hours / 24)}d ago`;
   }
 
-  // --- FarmRPG: capture ------------------------------------------------------
+  // --- FarmRPG: mastery and inventory -----------------------------------------
 
-  // The mastery and inventory captures are abridged to what the solver's
-  // parsers actually read, which is a good deal less than the page shows: the
-  // percentage/Track/Stop lines, item descriptions, mastery statuses, tier
-  // headers and category markers all go. (Mastery drops 25k to 19k and
-  // inventory 66k to 23k on a full farm, and both parse to exactly the same
-  // masteries and quantities as the full text.) The Copy Masteries script's
-  // buttons are the ones that copy the page verbatim.
-
-  // The one line the solver's mastery parser reads, beneath the item's name.
-  const PROGRESS_LINE = /^[\d,]+\s*\/\s*([\d,]+|∞)\s+Progress$/;
-  // ...and the inventory parser's: a quantity is nothing but digits and
-  // thousands separators, never a description ("+10% Exploring XP...") or a
-  // status line.
-  const QUANTITY_LINE = /^[\d,]+$/;
-
-  function findMasteryTitle() {
-    for (const x of $(".content-block-title")) {
-      if (x.textContent.startsWith("Mastery In-Progress")) return x;
-    }
-    return null;
-  }
-
-  // Item name and progress for everything the mastery title heads: the tiers
-  // still in progress, and the Mega Mastered list below them.
+  // The mastery and inventory are read off the page by the FarmRPG Capture
+  // library, which any script can share; this script only puts what it reads
+  // into the shape the solver's paste boxes take.
   //
-  // Read out of the DOM rather than off the page as text, because the tier
-  // headings collapse. A collapsed tier is still in the DOM but not on the
-  // page, so selecting the page would silently drop every item inside it --
-  // and a capture missing a tier reads to the solver as mastery not yet earned.
-  function readMasteryText() {
-    const masteryTitle = findMasteryTitle();
-    if (!masteryTitle) return null;
-    const blocks = [];
-    // Everything after the title to the end of the block it heads, the reach
-    // the selection had: what sits above it (Ready to Claim) stays left out.
-    for (let el = masteryTitle.nextElementSibling; el; el = el.nextElementSibling) {
-      for (const item of el.querySelectorAll(".item-title")) {
-        const name = item.querySelector("strong")?.textContent.trim();
-        // A tier heading has neither, and is skipped by having neither.
-        const progress = [...item.querySelectorAll("span")]
-          .map((span) => span.textContent.trim())
-          .find((text) => PROGRESS_LINE.test(text));
-        if (name && progress) blocks.push(`${name}\n${progress}`);
-      }
-    }
+  // That shape is abridged to what the solver's parsers actually read, which
+  // is a good deal less than the page shows: the percentage/Track/Stop lines,
+  // item descriptions, mastery statuses, tier headers and category markers all
+  // go. (Mastery drops 25k to 19k and inventory 66k to 23k on a full farm, and
+  // both parse to exactly the same masteries and quantities as the full text.)
+  // The Copy Masteries script's buttons are the ones that copy the page
+  // verbatim.
+
+  // The figures as the page writes them, which is what the solver parses:
+  // "985,416 / 1,000,000 Progress", "832,681,556 / ∞ Progress", "22,435".
+  const pageNumber = (n) => n.toLocaleString("en-US");
+
+  function masteryText(items) {
+    const blocks = Object.entries(items).map(([name, { progress, max }]) => {
+      const cap = max === null ? "∞" : pageNumber(max);
+      return `${name}\n${pageNumber(progress)} / ${cap} Progress`;
+    });
     return blocks.length ? `${blocks.join("\n\n")}\n` : "";
   }
 
-  function findInventoryBlock() {
-    return $(".list-block-search.contacts-block")[0] || null;
-  }
-
-  // An element's own text, leaving out whatever is nested inside it. The
-  // quantity is the bare text of its row's .item-after, but browser extensions
-  // that show mastery in the inventory add the item's progress to that cell in
-  // an element of their own, and the cell's textContent runs the two
-  // together: 107,949 progress and 22,435 held
-  // came out as one count of "107,94922,435", and a Mega Mastered item's
-  // non-numeric progress made its quantity unreadable, dropping it entirely.
-  function ownText(el) {
-    return [...el.childNodes]
-      .filter((node) => node.nodeType === Node.TEXT_NODE)
-      .map((node) => node.textContent)
-      .join("")
-      .trim();
-  }
-
-  // Item name and quantity for everything the inventory lists, read out of the
-  // DOM for the same reason the mastery is: the category headings collapse, and
-  // a collapsed category is still in the DOM but not on the page, so selecting
-  // the page silently dropped every item inside it -- and an item missing from
-  // the capture reads to the solver as one you don't hold.
-  //
-  // The category headings and the Inventory Stats card sharing the block have
-  // no item row of their own, so they are left out by having nothing to say.
-  function readInventoryText() {
-    const block = findInventoryBlock();
-    if (!block) return null;
-    const blocks = [];
-    for (const item of block.querySelectorAll(".item-inner")) {
-      const name = item.querySelector(".item-title strong")?.textContent.trim();
-      const after = item.querySelector(".item-after");
-      const quantity = after && ownText(after);
-      if (name && quantity && QUANTITY_LINE.test(quantity)) {
-        blocks.push(`${name}\n${quantity}`);
-      }
-    }
+  function inventoryText(items) {
+    const blocks = Object.entries(items).map(
+      ([name, quantity]) => `${name}\n${pageNumber(quantity)}`,
+    );
     return blocks.length ? `${blocks.join("\n\n")}\n` : "";
+  }
+
+  const TO_TEXT = [
+    ["mastery", MASTERY, masteryText],
+    ["inventory", INVENTORY, inventoryText],
+  ];
+
+  // Every capture the library holds or later makes is handed to the solver.
+  // What was stored for it already is left alone (storeCapture compares), so
+  // the library replaying what it holds when this subscribes is quiet unless
+  // the library has something this script never stored.
+  function handOverCaptures() {
+    const host = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+    const capture = host.farmrpgCapture;
+    if (!capture) {
+      console.error(
+        "Populate Solver: the FarmRPG Capture library isn't loaded, so mastery " +
+          "and inventory won't be captured. Add its @require line, ahead of this " +
+          "script's, to the installed script's header.",
+      );
+      return;
+    }
+    capture.subscribe((state, kind) => {
+      for (const [name, store, toText] of TO_TEXT) {
+        if (name === kind && state[kind]) storeCapture(store, toText(state[kind].items));
+      }
+    });
   }
 
   // --- FarmRPG: the farm page's building stats -------------------------------
@@ -708,13 +678,9 @@
   // ones reading the page behind it.
   let scanTimer = null;
 
+  // The mastery and inventory pages are the library's to scan (see
+  // handOverCaptures); this one reads the pages only the solver wants.
   function scanPage() {
-    const masteryText = readMasteryText();
-    if (masteryText) storeCapture(MASTERY, masteryText);
-
-    const inventoryText = readInventoryText();
-    if (inventoryText) storeCapture(INVENTORY, inventoryText);
-
     const farmStats =
       readFarmStats() ||
       readStorehouseStats() ||
@@ -723,8 +689,7 @@
       readPetStats() ||
       readLocationStats();
     if (farmStats) storeFarmStats(farmStats);
-
-    return !!(masteryText || inventoryText || farmStats);
+    return !!farmStats;
   }
 
   function scanSoon() {
@@ -737,6 +702,7 @@
 
   function initFarmRpg() {
     console.log("Populate Solver ready on FarmRPG (auto-capture on).");
+    handOverCaptures();
     navigation.addEventListener("currententrychange", scanSoon);
     scanSoon();
   }
